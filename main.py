@@ -1,30 +1,22 @@
-# 【【【 關鍵修正：解決 passlib 和 bcrypt 的套件衝突 】】】
-# 這一行「必須」放在所有 import 的最前面
-import os
-os.environ["PASSLIB_BCRYPT_BACKEND"] = "builtin"
-
-# ----------------------------------------------------
-
 import uvicorn
-import bcrypt # 我們現在直接使用 bcrypt
+import bcrypt  # 使用 bcrypt 直接處理密碼
+import jwt     # 使用 PyJWT 處理 Token
+import shutil  # 檔案操作
+import os
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Annotated
+
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File
-from fastapi.staticfiles import StaticFiles
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from fastapi.staticfiles import StaticFiles
 
 from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, Enum
 from sqlalchemy.orm import sessionmaker, declarative_base, Session, relationship, joinedload
 from pydantic import BaseModel, ConfigDict
-from typing import List, Optional, Annotated
 
-import jwt # 我們會使用 PyJWT
-from datetime import datetime, timedelta, timezone
-
-import shutil
-from pathlib import Path
-
-# --- 1. 資料庫設定 (Database Setup) ---
-
+# --- 1. 資料庫設定 ---
 SQLALCHEMY_DATABASE_URL = "sqlite:///./platform.db"
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
@@ -32,23 +24,29 @@ engine = create_engine(
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# 【新】上傳檔案的資料夾
+# --- 2. 設定上傳資料夾 ---
 UPLOAD_DIRECTORY = "uploads"
-
-# 【修正 FileExistsError】: 
-# 伺服器啟動時，更安全地檢查並建立 uploads 資料夾
 upload_path = Path(UPLOAD_DIRECTORY)
+
+# 安全建立資料夾：如果存在且是檔案則刪除，否則建立資料夾
 if upload_path.exists():
     if upload_path.is_file():
-        # 如果 'uploads' 是一個檔案 (不對)，刪除它
-        upload_path.unlink()
-        upload_path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.remove(upload_path)
+            upload_path.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass # 忽略刪除錯誤
 else:
-    # 如果 'uploads' 不存在，建立它
     upload_path.mkdir(parents=True, exist_ok=True)
 
+# --- 3. 安全性設定 ---
+SECRET_KEY = "YOUR_SUPER_SECRET_KEY_CHANGE_ME"  # 請更換為安全的密鑰
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-# --- 2. 資料庫模型 (Database Models) ---
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
+# --- 4. 資料庫模型 (Models) ---
 
 class User(Base):
     __tablename__ = "users"
@@ -57,14 +55,14 @@ class User(Base):
     hashed_password = Column(String, nullable=False)
     role = Column(Enum("client", "freelancer", name="user_roles"), nullable=False)
 
-    # 委託人的關聯
+    # 委託人關聯
     projects_owned = relationship(
         "Project", 
         foreign_keys="[Project.owner_id]", 
         back_populates="owner"
     )
     
-    # 接案人的關聯
+    # 接案人關聯
     bids = relationship("Bid", back_populates="freelancer")
     
     projects_assigned = relationship(
@@ -84,19 +82,9 @@ class Project(Base):
     selected_freelancer_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     submission_file_url = Column(String, nullable=True)
 
-    # 關聯
-    owner = relationship(
-        "User", 
-        foreign_keys=[owner_id], 
-        back_populates="projects_owned"
-    )
-    selected_freelancer = relationship(
-        "User", 
-        foreign_keys=[selected_freelancer_id], 
-        back_populates="projects_assigned"
-    )
+    owner = relationship("User", foreign_keys=[owner_id], back_populates="projects_owned")
+    selected_freelancer = relationship("User", foreign_keys=[selected_freelancer_id], back_populates="projects_assigned")
     bids = relationship("Bid", back_populates="project", cascade="all, delete-orphan")
-
 
 class Bid(Base):
     __tablename__ = "bids"
@@ -104,29 +92,31 @@ class Bid(Base):
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False)
     freelancer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     amount = Column(Float, nullable=False)
-    message = Column(String, nullable=True) # 【新】儲存承包意願
     
-    # 關聯
     project = relationship("Project", back_populates="bids")
     freelancer = relationship("User", back_populates="bids")
 
+# --- 5. Pydantic Schemas ---
 
-# --- 3. Pydantic 資料模型 (Schemas) ---
-
-# User Schemas
 class UserBase(BaseModel):
     username: str
 
 class UserCreate(UserBase):
     password: str
-    role: str # "client" 或 "freelancer"
+    role: str 
 
 class UserInDB(UserBase):
     id: int
     role: str
     model_config = ConfigDict(from_attributes=True)
 
-# Project Schemas
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+class TokenData(BaseModel):
+    username: Optional[str] = None
+
 class ProjectBase(BaseModel):
     title: str
     description: Optional[str] = None
@@ -145,79 +135,24 @@ class ProjectInDB(ProjectBase):
     submission_file_url: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
-# Bid Schemas
 class BidBase(BaseModel):
     amount: float
-    message: Optional[str] = None
 
 class BidCreate(BidBase):
     pass
 
-# 【【 修正 NameError 】】：我們把 BidInDB 加回來
 class BidInDB(BidBase):
     id: int
     project_id: int
     freelancer_id: int
     model_config = ConfigDict(from_attributes=True)
 
-# 【新】用於「查看投標」時，同時回傳接案人資訊
 class BidInDBWithFreelancer(BidInDB):
-    freelancer: UserInDB # 巢狀 Pydantic 模型
+    freelancer: UserInDB
+    model_config = ConfigDict(from_attributes=True)
 
-# Token Schemas
-class Token(BaseModel):
-    access_token: str
-    token_type: str
+# --- 6. 輔助函式 (Auth & DB) ---
 
-class TokenData(BaseModel):
-    username: Optional[str] = None
-
-
-# --- 4. 安全性 & 密碼處理 (Security & Hashing) ---
-
-# 【【 修正：移除 passlib，改用 bcrypt 】】
-
-def get_password_hash(password: str) -> str:
-    """使用 bcrypt 加密密碼"""
-    password_bytes = password.encode('utf-8')
-    # 【修正 72 bytes 錯誤】: bcrypt 只接受 72 bytes
-    if len(password_bytes) > 72:
-        password_bytes = password_bytes[:72]
-        
-    pwd_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt())
-    return pwd_hash.decode('utf-8') # 存入資料庫時存為字串
-
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """驗證密碼"""
-    try:
-        password_bytes = plain_password.encode('utf-8')
-        if len(password_bytes) > 72:
-            password_bytes = password_bytes[:72]
-            
-        hashed_password_bytes = hashed_password.encode('utf-8')
-        return bcrypt.checkpw(password_bytes, hashed_password_bytes)
-    except Exception:
-        return False
-
-# JWT Token 設定
-SECRET_KEY = "YOUR_SUPER_SECRET_KEY" # 在生產環境中請務必更換
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
-
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    """建立 JWT access token"""
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
-    else:
-        expire = datetime.now(timezone.utc) + timedelta(minutes=15)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
-
-# 【【 修正：明確指定 SessionLocal 】】
 def get_db():
     db = SessionLocal()
     try:
@@ -225,8 +160,33 @@ def get_db():
     finally:
         db.close()
 
+def get_password_hash(password: str) -> str:
+    password_bytes = password.encode('utf-8')
+    # bcrypt 限制 72 bytes
+    if len(password_bytes) > 72:
+        password_bytes = password_bytes[:72]
+    salt = bcrypt.gensalt()
+    return bcrypt.hashpw(password_bytes, salt).decode('utf-8')
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    try:
+        password_bytes = plain_password.encode('utf-8')
+        if len(password_bytes) > 72:
+            password_bytes = password_bytes[:72]
+        return bcrypt.checkpw(password_bytes, hashed_password.encode('utf-8'))
+    except Exception:
+        return False
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.now(timezone.utc) + expires_delta
+    else:
+        expire = datetime.now(timezone.utc) + timedelta(minutes=15)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
 async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: Session = Depends(get_db)):
-    """解析 token 並獲取目前使用者"""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="無法驗證憑證",
@@ -238,7 +198,7 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: Se
         if username is None:
             raise credentials_exception
         token_data = TokenData(username=username)
-    except (jwt.PyJWTError, jwt.exceptions.DecodeError): #【修正】捕捉 jwt 錯誤
+    except jwt.PyJWTError:
         raise credentials_exception
     
     user = db.query(User).filter(User.username == token_data.username).first()
@@ -246,59 +206,47 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)], db: Se
         raise credentials_exception
     return user
 
-# 依賴：檢查使用者是否為「委託人」
 def get_current_client_user(current_user: Annotated[User, Depends(get_current_user)]):
     if current_user.role != "client":
         raise HTTPException(status_code=403, detail="權限不足：需要委託人身份")
     return current_user
 
-# 依賴：檢查使用者是否為「接案人」
 def get_current_freelancer_user(current_user: Annotated[User, Depends(get_current_user)]):
     if current_user.role != "freelancer":
         raise HTTPException(status_code=403, detail="權限不足：需要接案人身份")
     return current_user
 
-
-# --- 5. FastAPI 應用程式 & 路由 (App & Routes) ---
+# --- 7. FastAPI App 初始化 ---
 
 app = FastAPI()
 
-# 【【【 關鍵修正：將「建立表格」移到這裡 】】】
-# 這樣 Uvicorn 啟動時就會執行，而不是等到 __name__ == "__main__"
+# 確保資料庫表格建立 (關鍵位置)
 Base.metadata.create_all(bind=engine)
 
-
-# CORS 中間件
+# CORS 設定
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # 允許所有來源
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# 掛載靜態檔案 (用於提供上傳的檔案)
+# 掛載上傳目錄
 app.mount("/uploads", StaticFiles(directory=UPLOAD_DIRECTORY), name="uploads")
 
-
-# --- 使用者認證 (Auth Routes) ---
+# --- 8. API 路由 ---
 
 @app.post("/register", response_model=UserInDB)
 def register(user: UserCreate, db: Session = Depends(get_db)):
-    """
-    註冊新使用者 (委託人或接案人)
-    """
-    db_user = db.query(User).filter(User.username == user.username).first()
-    if db_user:
+    if db.query(User).filter(User.username == user.username).first():
         raise HTTPException(status_code=400, detail="此用戶名已被註冊")
-    
     if user.role not in ["client", "freelancer"]:
         raise HTTPException(status_code=400, detail="無效的角色")
         
-    hashed_password = get_password_hash(user.password)
     db_user = User(
         username=user.username, 
-        hashed_password=hashed_password, 
+        hashed_password=get_password_hash(user.password), 
         role=user.role
     )
     db.add(db_user)
@@ -307,47 +255,25 @@ def register(user: UserCreate, db: Session = Depends(get_db)):
     return db_user
 
 @app.post("/token", response_model=Token)
-async def login_for_access_token(
-    form_data: Annotated[OAuth2PasswordRequestForm, Depends()], 
-    db: Session = Depends(get_db)
-):
-    """
-    使用者登入並獲取 Access Token
-    """
+async def login_for_access_token(form_data: Annotated[OAuth2PasswordRequestForm, Depends()], db: Session = Depends(get_db)):
     user = db.query(User).filter(User.username == form_data.username).first()
     if not user or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="用戶名或密碼不正確",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用戶名或密碼不正確")
+    
     access_token = create_access_token(
-        data={"sub": user.username}, expires_delta=access_token_expires
+        data={"sub": user.username}, 
+        expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     return {"access_token": access_token, "token_type": "bearer"}
 
 @app.get("/users/me", response_model=UserInDB)
-async def read_users_me(
-    current_user: Annotated[User, Depends(get_current_user)]
-):
-    """
-    獲取目前登入的使用者資訊
-    """
+async def read_users_me(current_user: Annotated[User, Depends(get_current_user)]):
     return current_user
 
-
-# --- 專案 (Project Routes) ---
+# --- 專案相關 API ---
 
 @app.post("/projects/", response_model=ProjectInDB)
-def create_project(
-    project: ProjectCreate, 
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_client_user) # 只有委託人能建立
-):
-    """
-    委託人：建立一個新專案
-    """
+def create_project(project: ProjectCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_project = Project(**project.model_dump(), owner_id=current_user.id, status="open")
     db.add(db_project)
     db.commit()
@@ -355,24 +281,12 @@ def create_project(
     return db_project
 
 @app.put("/projects/{project_id}", response_model=ProjectInDB)
-def update_project(
-    project_id: int,
-    project_update: ProjectUpdate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_client_user)
-):
-    """
-    委託人：修改自己的專案 (僅限 open 狀態)
-    """
+def update_project(project_id: int, project_update: ProjectUpdate, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.owner_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
+    if db_project.status != "open": raise HTTPException(status_code=400, detail="專案已開始，無法修改")
     
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足，您不是此專案的擁有者")
-    if db_project.status != "open":
-        raise HTTPException(status_code=400, detail="專案已開始，無法修改")
-        
     db_project.title = project_update.title
     db_project.description = project_update.description
     db.commit()
@@ -381,59 +295,25 @@ def update_project(
 
 @app.get("/projects/", response_model=List[ProjectInDB])
 def read_open_projects(db: Session = Depends(get_db)):
-    """
-    所有人 (包含接案人)：查看所有「開放中 (open)」的專案
-    """
-    projects = db.query(Project).filter(Project.status == "open").all()
-    return projects
+    return db.query(Project).filter(Project.status == "open").all()
 
 @app.get("/projects/my", response_model=List[ProjectInDB])
-def read_my_projects(
-    db: Session = Depends(get_db), 
-    current_user: User = Depends(get_current_client_user) # 只有委託人能看
-):
-    """
-    委託人：查看自己建立的「所有」專案 (包含各種狀態)
-    """
-    projects = db.query(Project).filter(Project.owner_id == current_user.id).order_by(Project.id.desc()).all()
-    return projects
+def read_my_projects(db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
+    return db.query(Project).filter(Project.owner_id == current_user.id).order_by(Project.id.desc()).all()
 
 @app.get("/projects/assigned", response_model=List[ProjectInDB])
-def read_assigned_projects(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_freelancer_user) # 只有接案人能看
-):
-    """
-    接案人：查看「我承接的」專案 (歷史專案列表)
-    """
-    projects = db.query(Project).filter(Project.selected_freelancer_id == current_user.id).order_by(Project.id.desc()).all()
-    return projects
+def read_assigned_projects(db: Session = Depends(get_db), current_user: User = Depends(get_current_freelancer_user)):
+    return db.query(Project).filter(Project.selected_freelancer_id == current_user.id).order_by(Project.id.desc()).all()
 
+# --- 投標相關 API ---
 
-# --- 投標 (Bid Routes) ---
-
-@app.post("/projects/{project_id}/bid", response_model=BidInDB) # 【【 修正：使用 BidInDB 】】
-def create_bid(
-    project_id: int,
-    bid: BidCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_freelancer_user) # 只有接案人能投標
-):
-    """
-    接案人：對一個「開放中」的專案提出投標
-    """
+@app.post("/projects/{project_id}/bid", response_model=BidInDB)
+def create_bid(project_id: int, bid: BidCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_freelancer_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.status != "open":
-        raise HTTPException(status_code=400, detail="此專案已關閉投標")
-
-    # 檢查是否已投標
-    existing_bid = db.query(Bid).filter(
-        Bid.project_id == project_id, 
-        Bid.freelancer_id == current_user.id
-    ).first()
-    if existing_bid:
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.status != "open": raise HTTPException(status_code=400, detail="此專案已關閉投標")
+    
+    if db.query(Bid).filter(Bid.project_id == project_id, Bid.freelancer_id == current_user.id).first():
         raise HTTPException(status_code=400, detail="您已經投標過此專案")
 
     db_bid = Bid(**bid.model_dump(), project_id=project_id, freelancer_id=current_user.id)
@@ -443,150 +323,76 @@ def create_bid(
     return db_bid
 
 @app.get("/projects/{project_id}/bids", response_model=List[BidInDBWithFreelancer])
-def read_project_bids(
-    project_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_client_user) # 只有委託人能看投標
-):
-    """
-    委託人：查看自己專案的「所有」投標
-    """
+def read_project_bids(project_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足")
-
-    # 【Bug 修正】: 
-    # 使用 joinedload 強制 SQLAlchemy 載入 freelancer 關聯
-    bids = db.query(Bid).options(
-        joinedload(Bid.freelancer)
-    ).filter(Bid.project_id == project_id).all()
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.owner_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
     
-    return bids
+    return db.query(Bid).options(joinedload(Bid.freelancer)).filter(Bid.project_id == project_id).all()
 
 @app.post("/bids/{bid_id}/accept", response_model=ProjectInDB)
-def accept_bid(
-    bid_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_client_user)
-):
-    """
-    委託人：接受一個投標，並將專案狀態改為 'in_progress'
-    """
+def accept_bid(bid_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_bid = db.query(Bid).options(joinedload(Bid.project)).filter(Bid.id == bid_id).first()
-    
-    if not db_bid:
-        raise HTTPException(status_code=404, detail="投標不存在")
+    if not db_bid: raise HTTPException(status_code=404, detail="投標不存在")
     
     db_project = db_bid.project
-    if db_project.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足")
-    if db_project.status != "open":
-        raise HTTPException(status_code=400, detail="專案狀態不是開放中，無法接受投標")
+    if db_project.owner_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
+    if db_project.status != "open": raise HTTPException(status_code=400, detail="專案狀態不是開放中")
 
-    # 更新專案狀態
     db_project.status = "in_progress"
     db_project.selected_freelancer_id = db_bid.freelancer_id
-    
     db.commit()
     db.refresh(db_project)
     return db_project
 
-
-# --- 結案與檔案上傳 (Submission & File Routes) ---
+# --- 結案與檔案上傳 API ---
 
 @app.post("/projects/{project_id}/submit_file", response_model=ProjectInDB)
-def submit_file_for_project(
-    project_id: int,
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_freelancer_user)
-):
-    """
-    接案人：上傳結案檔案，並將專案狀態改為 'submitted'
-    """
+def submit_file_for_project(project_id: int, file: UploadFile = File(...), db: Session = Depends(get_db), current_user: User = Depends(get_current_freelancer_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
-    
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.selected_freelancer_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足，您不是此專案的接案人")
-    if db_project.status not in ["in_progress", "submitted"]: # 允許重新提交
-        raise HTTPException(status_code=400, detail="專案不是在『進行中』狀態")
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.selected_freelancer_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
+    if db_project.status not in ["in_progress", "submitted"]: raise HTTPException(status_code=400, detail="專案不是在『進行中』狀態")
 
-    # --- 檔案儲存邏輯 ---
     try:
-        # 確保檔案名安全 (可選，但建議)
         safe_filename = f"{datetime.now(timezone.utc).timestamp()}_{file.filename.replace(' ', '_')}"
-        file_path = Path(UPLOAD_DIRECTORY) / safe_filename
-        
+        file_path = upload_path / safe_filename
         with file_path.open("wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
-            
-        file_url = f"/{UPLOAD_DIRECTORY}/{safe_filename}"
+        
+        db_project.status = "submitted"
+        db_project.submission_file_url = f"/{UPLOAD_DIRECTORY}/{safe_filename}"
+        db.commit()
+        db.refresh(db_project)
+        return db_project
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"檔案儲存失敗: {e}")
+        raise HTTPException(status_code=500, detail=f"檔案上傳失敗: {e}")
     finally:
         file.file.close()
-    
-    # 更新專案狀態和檔案 URL
-    db_project.status = "submitted"
-    db_project.submission_file_url = file_url
-    db.commit()
-    db.refresh(db_project)
-    return db_project
 
 @app.post("/projects/{project_id}/complete", response_model=ProjectInDB)
-def complete_project(
-    project_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_client_user)
-):
-    """
-    委託人：接受結案，將專案狀態改為 'completed'
-    """
+def complete_project(project_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.owner_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
+    if db_project.status != "submitted": raise HTTPException(status_code=400, detail="專案不是在『已提交』狀態")
     
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足")
-    if db_project.status != "submitted":
-        raise HTTPException(status_code=400, detail="專案不是在『已提交審核』狀態")
-
     db_project.status = "completed"
     db.commit()
     db.refresh(db_project)
     return db_project
 
 @app.post("/projects/{project_id}/reject", response_model=ProjectInDB)
-def reject_project(
-    project_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_client_user)
-):
-    """
-    委託人：退件，將專案狀態退回 'in_progress'
-    """
+def reject_project(project_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_client_user)):
     db_project = db.query(Project).filter(Project.id == project_id).first()
+    if not db_project: raise HTTPException(status_code=404, detail="專案不存在")
+    if db_project.owner_id != current_user.id: raise HTTPException(status_code=403, detail="權限不足")
+    if db_project.status != "submitted": raise HTTPException(status_code=400, detail="專案不是在『已提交』狀態")
     
-    if not db_project:
-        raise HTTPException(status_code=404, detail="專案不存在")
-    if db_project.owner_id != current_user.id:
-        raise HTTPException(status_code=403, detail="權限不足")
-    if db_project.status != "submitted":
-        raise HTTPException(status_code=400, detail="專案不是在『已提交審核』狀態")
-
-    db_project.status = "in_progress" # 退回進行中
+    db_project.status = "in_progress"
     db.commit()
     db.refresh(db_project)
     return db_project
 
-
-# --- 伺服器啟動 (用於本地開發) ---
 if __name__ == "__main__":
-    # 【【【 關鍵修正：將「建立表格」移到上面 】】】
-    # Base.metadata.create_all(bind=engine) # <--- 已移到 app = FastAPI() 之後
-    
     uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
